@@ -12,7 +12,7 @@ export async function onRequestGet({request}) {
    const planes=ac.filter(q=>/^[A-Z]{3}[0-9][A-Z0-9]*$/.test(q.flight?.trim()||'')&&Number.isFinite(q.lat)&&Number.isFinite(q.lon)).slice(0,100).map(q=>({callsign:q.flight.trim(),lat:q.lat,lng:q.lon}));
    if(planes.length){const res=await fetch('https://api.adsb.lol/api/0/routeset',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({planes}),signal:AbortSignal.timeout(4000)});if(res.ok){const rows=await res.json();if(Array.isArray(rows)){const routes=new Map(rows.filter(x=>x.plausible===true&&x._airports?.length===2).map(x=>[x.callsign,x._airports.map(a=>({code:a.iata||a.icao,city:a.location}))]));for(const q of ac){const route=routes.get(q.flight?.trim());if(route)q.skyRoute=route;}}}}
   } catch(e){console.warn('Optional route lookup',String(e));}
-  const response=Response.json({ac},{headers:{'Cache-Control':'public, max-age=30'}});
+  const response=Response.json({ac,fetchedAt:Date.now()},{headers:{'Cache-Control':'public, max-age=240'}});
   try { await caches.default.put(key,response.clone()); } catch(e) { console.warn('Cache write',String(e)); }
   return response;
  } catch(e) { console.error(stage,String(e)); return Response.json({error:'Aircraft feed unavailable',stage,detail:String(e).slice(0,200)},{status:503,headers:{'Cache-Control':'no-store'}}); }
