@@ -1,19 +1,26 @@
+const providers=[
+ {name:'adsb.lol',url:'https://api.adsb.lol/v2/point/46.74/-96.24/90'},
+ {name:'adsb.fi',url:'https://opendata.adsb.fi/api/v3/lat/46.74/lon/-96.24/dist/90'}
+];
 export async function onRequestGet({request}) {
- const key = new Request(new URL('/api/aircraft',request.url));
- try { const hit = await caches.default.match(key); if(hit) return hit; } catch(e) { console.warn('Cache read',String(e)); }
- let stage='fetch';
- try {
-  const upstream = await fetch('https://api.adsb.lol/v2/point/46.74/-96.24/90',{headers:{Accept:'application/json'},signal:AbortSignal.timeout(15000)});
-  if(!upstream.ok) return Response.json({error:'Aircraft feed unavailable',stage:'upstream HTTP',status:upstream.status},{status:503,headers:{'Cache-Control':'no-store'}});
-  stage='parse'; const data=await upstream.json();
-  if(!Array.isArray(data.ac)) throw new Error('Invalid feed');
-  const ac=data.ac;
-  try {
-   const planes=ac.filter(q=>/^[A-Z]{3}[0-9][A-Z0-9]*$/.test(q.flight?.trim()||'')&&Number.isFinite(q.lat)&&Number.isFinite(q.lon)).slice(0,100).map(q=>({callsign:q.flight.trim(),lat:q.lat,lng:q.lon}));
-   if(planes.length){const res=await fetch('https://api.adsb.lol/api/0/routeset',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({planes}),signal:AbortSignal.timeout(4000)});if(res.ok){const rows=await res.json();if(Array.isArray(rows)){const routes=new Map(rows.filter(x=>x.plausible===true&&x._airports?.length===2).map(x=>[x.callsign,x._airports.map(a=>({code:a.iata||a.icao,city:a.location}))]));for(const q of ac){const route=routes.get(q.flight?.trim());if(route)q.skyRoute=route;}}}}
-  } catch(e){console.warn('Optional route lookup',String(e));}
-  const response=Response.json({ac,fetchedAt:Date.now()},{headers:{'Cache-Control':'public, max-age=240'}});
-  try { await caches.default.put(key,response.clone()); } catch(e) { console.warn('Cache write',String(e)); }
-  return response;
- } catch(e) { console.error(stage,String(e)); return Response.json({error:'Aircraft feed unavailable',stage,detail:String(e).slice(0,200)},{status:503,headers:{'Cache-Control':'no-store'}}); }
+ const cache=caches.default, key=new Request(new URL('/__aircraft_snapshot_v2',request.url));
+ try{const hit=await cache.match(key);if(hit)return hit}catch(e){console.warn('Cache read',String(e))}
+ const errors=[];
+ for(const provider of providers){
+ const cooldown=new Request(new URL('/__feed_cooldown/'+provider.name,request.url));
+ try{
+ if(await cache.match(cooldown)){errors.push({provider:provider.name,status:'cooldown'});continue}
+ const upstream=await fetch(provider.url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(15000)});
+ if(!upstream.ok){
+ errors.push({provider:provider.name,status:upstream.status});
+ const retry=upstream.headers.get('Retry-After'), seconds=retry&&/^\d+$/.test(retry)?Number(retry):retry?Math.ceil((Date.parse(retry)-Date.now())/1000):0;
+ await cache.put(cooldown,new Response('cooldown',{headers:{'Cache-Control':'public, max-age='+Math.max(upstream.status===429?1800:240,Number.isFinite(seconds)?seconds:0)}})).catch(()=>{});
+ continue;
+ }
+ const data=await upstream.json();if(!Array.isArray(data.ac))throw Error('Invalid feed');
+ const response=Response.json({ac:data.ac,fetchedAt:Date.now(),provider:provider.name},{headers:{'Cache-Control':'public, max-age=240'}});
+ await cache.put(key,response.clone()).catch(()=>{});return response;
+ }catch(e){errors.push({provider:provider.name,status:String(e).slice(0,120)});await cache.put(cooldown,new Response('cooldown',{headers:{'Cache-Control':'public, max-age=240'}})).catch(()=>{})}
+ }
+ return Response.json({error:'Aircraft feed unavailable',errors},{status:503,headers:{'Cache-Control':'no-store'}});
 }
