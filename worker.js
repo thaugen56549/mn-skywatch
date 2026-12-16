@@ -1,5 +1,5 @@
 import { onRequestGet } from './functions/api/aircraft.js';
-export default { async fetch(request, env) { const url = new URL(request.url); if (url.pathname === '/api/aircraft') { if(request.method !== 'GET') return new Response('Method not allowed',{status:405}); return onRequestGet({request}); } if(url.pathname === '/api/route') return route(request); return env.ASSETS.fetch(request); } };
+export default { async fetch(request, env) { const url = new URL(request.url); if (url.pathname === '/api/aircraft') { if(request.method !== 'GET') return new Response('Method not allowed',{status:405}); return onRequestGet({request,env}); } if(url.pathname === '/api/route') return route(request); return env.ASSETS.fetch(request); } };
 
 let nextLookup=0;
 async function route(request){
