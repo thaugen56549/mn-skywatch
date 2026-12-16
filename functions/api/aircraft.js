@@ -17,46 +17,63 @@ function retrySeconds(value){
  const n=/^\d+$/.test(value)?Number(value):Math.ceil((Date.parse(value)-Date.now())/1000);
  return Number.isFinite(n)?Math.max(0,n):0;
 }
+async function fetchFeed(provider,headers){
+ const original=new URL(provider.url);
+ let url=original;
+ for(let hop=0;hop<3;hop++){
+ const res=await fetch(url.href,{headers,redirect:'manual',signal:AbortSignal.timeout(10000)});
+ if(![301,302,303,307,308].includes(res.status))return res;
+ const location=res.headers.get('Location');
+ if(!location)throw Error('missing redirect location');
+ const target=new URL(location,url);
+ if(target.origin!==original.origin||target.username||target.password)throw Error('redirect blocked');
+ url=target;
+ }
+ throw Error('redirect limit');
+}
 export async function onRequestGet({request,env={}}) {
  const cache=caches.default, key=new Request(new URL('/__aircraft_snapshot_v3',request.url));
  const apiKey=typeof env.ADSB_API_KEY==='string'?env.ADSB_API_KEY.trim():'';
- if(recent&&Date.now()-recent.fetchedAt<SNAPSHOT_SECONDS*1000)return reply(recent);
+ const keyConfigured=!!apiKey;
+ if(recent&&Date.now()-recent.fetchedAt<SNAPSHOT_SECONDS*1000)return reply({...recent,keyConfigured});
  const hit=await get(cache,key);
- if(hit&&Array.isArray(hit.ac)&&Date.now()-hit.fetchedAt<SNAPSHOT_SECONDS*1000){recent=hit;return reply(hit)}
+ if(hit&&Array.isArray(hit.ac)&&Date.now()-hit.fetchedAt<SNAPSHOT_SECONDS*1000){recent=hit;return reply({...hit,keyConfigured})}
  const errors=[];
  for(const provider of providers){
- const authenticated=provider.name==='adsb.lol'&&!!apiKey;
+ const authenticated=provider.name==='adsb.lol'&&keyConfigured;
  const mode=provider.name+(authenticated?'-keyed':'');
  const cooldown=new Request(new URL('/__feed_cooldown_v3/'+mode,request.url));
- const stored=await get(cache,cooldown);
- if(Math.max(memoryCooldown.get(mode)||0,stored?.until||0)>Date.now()){
- errors.push({provider:provider.name,status:'cooldown'});continue;
+ const stored=await get(cache,cooldown), local=memoryCooldown.get(mode);
+ const active=(local?.until||0)>(stored?.until||0)?local:stored;
+ if(active?.until>Date.now()){
+ errors.push({provider:provider.name,status:'cooldown',reason:active.reason??'previous failure (not recorded)',retryAt:new Date(active.until).toISOString(),retryInSeconds:Math.ceil((active.until-Date.now())/1000)});continue;
  }
- // Set a short local gate before fetching to reduce simultaneous cache misses.
- memoryCooldown.set(mode,Date.now()+SNAPSHOT_SECONDS*1000);
- const pause=async seconds=>{
- const until=Date.now()+seconds*1000;
- memoryCooldown.set(mode,until);
- await put(cache,cooldown,{until},seconds);
+ const pause=async(seconds,reason)=>{
+ const info={until:Date.now()+seconds*1000,reason};
+ memoryCooldown.set(mode,info);
+ await put(cache,cooldown,info,seconds);
  };
+ let stage='network';
  try{
  const headers={Accept:'application/json'};
  if(authenticated)headers['x-api-key']=apiKey;
- // Never forward the key to another domain, including through redirects.
- const upstream=await fetch(provider.url,{headers,redirect:'error',signal:AbortSignal.timeout(15000)});
+ const upstream=await fetchFeed(provider,headers);
  if(!upstream.ok){
  errors.push({provider:provider.name,status:upstream.status});
  const minimum=[401,403,429].includes(upstream.status)?1800:240;
- await pause(Math.max(minimum,retrySeconds(upstream.headers.get('Retry-After'))));
+ await pause(Math.max(minimum,retrySeconds(upstream.headers.get('Retry-After'))),upstream.status);
  continue;
  }
+ stage='invalid response';
  const data=await upstream.json();if(!Array.isArray(data.ac))throw Error('Invalid feed');
  recent={ac:data.ac,fetchedAt:Date.now(),provider:provider.name,authenticated};
  await put(cache,key,recent,SNAPSHOT_SECONDS);
- return reply(recent);
- }catch{
- errors.push({provider:provider.name,status:'feed error'});await pause(240);
+ return reply({...recent,keyConfigured,errors});
+ }catch(e){
+ const allowed=['redirect blocked','redirect limit','missing redirect location'];
+ const reason=allowed.includes(e?.message)?e.message:e?.name==='TimeoutError'||e?.name==='AbortError'?'timeout':stage;
+ errors.push({provider:provider.name,status:reason});await pause(240,reason);
  }
  }
- return reply({error:'Aircraft feed unavailable',errors},503);
+ return reply({error:'Aircraft feed unavailable',keyConfigured,errors},503);
 }
