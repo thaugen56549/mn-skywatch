@@ -17,6 +17,25 @@ function retrySeconds(value){
  const n=/^\d+$/.test(value)?Number(value):Math.ceil((Date.parse(value)-Date.now())/1000);
  return Number.isFinite(n)?Math.max(0,n):0;
 }
+function keyShape(key){
+ if(!key)return 'missing';
+ if(!key.startsWith('sk-lol-'))return 'unexpected prefix';
+ if(!/^[\x21-\x7e]+$/.test(key)||/["'<>]/.test(key))return 'invalid characters or multiple lines';
+ return 'plausible (not verified)';
+}
+function connectionReason(error,stage){
+ const msg=String(error?.message||'').toLowerCase();
+ if(error?.name==='TimeoutError'||error?.name==='AbortError'||/timed? ?out|timeout/.test(msg))return 'timeout';
+ if(/header|byte string|bytestring|invalid character/.test(msg))return 'invalid HTTP header';
+ if(/dns|resolve|enotfound|eai_again/.test(msg))return 'DNS resolution failure';
+ if(/tls|ssl|certificate|handshake/.test(msg))return 'TLS connection failure';
+ if(/connection refused|econnrefused/.test(msg))return 'connection refused';
+ if(/connection reset|econnreset|socket hang up|disconnected/.test(msg))return 'connection reset';
+ if(/network connection lost/.test(msg))return 'network connection lost';
+ if(/network|fetch failed|internal error/.test(msg))return 'upstream network failure';
+ if(['redirect blocked','redirect limit','missing redirect location'].includes(msg))return msg;
+ return stage==='network'?(error?.name==='TypeError'?'network TypeError':'upstream connection failure'):stage;
+}
 async function fetchFeed(provider,headers){
  const original=new URL(provider.url);
  let url=original;
@@ -34,13 +53,16 @@ async function fetchFeed(provider,headers){
 export async function onRequestGet({request,env={}}) {
  const cache=caches.default, key=new Request(new URL('/__aircraft_snapshot_v3',request.url));
  const apiKey=typeof env.ADSB_API_KEY==='string'?env.ADSB_API_KEY.trim():'';
- const keyConfigured=!!apiKey;
- if(recent&&Date.now()-recent.fetchedAt<SNAPSHOT_SECONDS*1000)return reply({...recent,keyConfigured});
+ const keyConfigured=!!apiKey, keyFormat=keyShape(apiKey);
+ if(recent&&Date.now()-recent.fetchedAt<SNAPSHOT_SECONDS*1000)return reply({...recent,keyConfigured,keyFormat});
  const hit=await get(cache,key);
- if(hit&&Array.isArray(hit.ac)&&Date.now()-hit.fetchedAt<SNAPSHOT_SECONDS*1000){recent=hit;return reply({...hit,keyConfigured})}
+ if(hit&&Array.isArray(hit.ac)&&Date.now()-hit.fetchedAt<SNAPSHOT_SECONDS*1000){recent=hit;return reply({...hit,keyConfigured,keyFormat})}
  const errors=[];
  for(const provider of providers){
  const authenticated=provider.name==='adsb.lol'&&keyConfigured;
+ if(authenticated&&keyFormat!=='plausible (not verified)'){
+ errors.push({provider:provider.name,status:'secret format invalid',reason:keyFormat});continue;
+ }
  const mode=provider.name+(authenticated?'-keyed':'');
  const cooldown=new Request(new URL('/__feed_cooldown_v3/'+mode,request.url));
  const stored=await get(cache,cooldown), local=memoryCooldown.get(mode);
@@ -55,8 +77,10 @@ export async function onRequestGet({request,env={}}) {
  };
  let stage='network';
  try{
- const headers={Accept:'application/json'};
- if(authenticated)headers['x-api-key']=apiKey;
+ stage='header construction';
+ const headers=new Headers({Accept:'application/json'});
+ if(authenticated)headers.set('x-api-key',apiKey);
+ stage='network';
  const upstream=await fetchFeed(provider,headers);
  if(!upstream.ok){
  errors.push({provider:provider.name,status:upstream.status});
@@ -68,12 +92,11 @@ export async function onRequestGet({request,env={}}) {
  const data=await upstream.json();if(!Array.isArray(data.ac))throw Error('Invalid feed');
  recent={ac:data.ac,fetchedAt:Date.now(),provider:provider.name,authenticated};
  await put(cache,key,recent,SNAPSHOT_SECONDS);
- return reply({...recent,keyConfigured,errors});
+ return reply({...recent,keyConfigured,keyFormat,errors});
  }catch(e){
- const allowed=['redirect blocked','redirect limit','missing redirect location'];
- const reason=allowed.includes(e?.message)?e.message:e?.name==='TimeoutError'||e?.name==='AbortError'?'timeout':stage;
+ const reason=connectionReason(e,stage);
  errors.push({provider:provider.name,status:reason});await pause(240,reason);
  }
  }
- return reply({error:'Aircraft feed unavailable',keyConfigured,errors},503);
+ return reply({error:'Aircraft feed unavailable',keyConfigured,keyFormat,errors},503);
 }
